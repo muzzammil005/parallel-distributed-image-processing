@@ -15,6 +15,8 @@ public final class DistributedProtocol {
     public static final int OP_BRIGHTNESS = 2;
     public static final int OP_BOX_BLUR = 3;
     public static final int OP_SOBEL_EDGE = 4;
+    public static final int OP_PING = 99;
+    public static final int PING_ACK = 0x504F4E47; // "PONG"
 
     private DistributedProtocol() {
     }
@@ -92,6 +94,10 @@ public final class DistributedProtocol {
     public static TileRequest readRequest(DataInputStream in) throws IOException {
         long jobId = in.readLong();
         int operation = in.readInt();
+        return readRequestBody(in, jobId, operation);
+    }
+
+    public static TileRequest readRequestBody(DataInputStream in, long jobId, int operation) throws IOException {
         int brightnessDelta = in.readInt();
         int fullWidth = in.readInt();
         int fullHeight = in.readInt();

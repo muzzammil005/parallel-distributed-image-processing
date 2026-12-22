@@ -14,8 +14,12 @@ import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
+import javax.swing.JScrollPane;
+import javax.swing.JTable;
+import javax.swing.JTextArea;
 import javax.swing.SwingConstants;
 import javax.swing.SwingWorker;
+import javax.swing.Timer;
 import javax.swing.border.EmptyBorder;
 import javax.swing.filechooser.FileNameExtensionFilter;
 import java.awt.BorderLayout;
@@ -73,6 +77,7 @@ public class ImageProcessorFrame extends JFrame {
     private final JComboBox<Integer> threadSelector;
     private final JCheckBox threeTrialCheckBox;
     private final JButton runParallelButton;
+    private final JComboBox<MasterClient.LoadBalanceMode> loadBalanceSelector;
     private final JButton checkWorkersButton;
     private final JButton runDistributedButton;
     private final JLabel worker1StatusLabel;
@@ -85,6 +90,10 @@ public class ImageProcessorFrame extends JFrame {
     private final JLabel distributedSpeedupLabel;
     private final JLabel distributedEfficiencyLabel;
     private final JLabel statusLabel;
+    private final JTextArea recoveryLogArea;
+    private volatile boolean healthCheckInFlight;
+    private Boolean lastWorker1Online;
+    private Boolean lastWorker2Online;
 
     public ImageProcessorFrame() {
         setTitle("Parallel & Distributed Image Processing System - Phase 5");
@@ -149,16 +158,19 @@ public class ImageProcessorFrame extends JFrame {
         parallelPanel.add(threeTrialCheckBox);
         parallelPanel.add(runParallelButton);
 
-        JPanel distributedPanel = new JPanel(new FlowLayout(FlowLayout.CENTER, 12, 4));
+        JPanel distributedPanel = new JPanel(new FlowLayout(FlowLayout.CENTER, 10, 4));
         distributedPanel.setBorder(BorderFactory.createTitledBorder("Distributed Execution (2 Local Workers) & Benchmarking"));
         worker1StatusLabel = new JLabel("Worker 1 (5001): Unknown");
         worker2StatusLabel = new JLabel("Worker 2 (5002): Unknown");
+        loadBalanceSelector = new JComboBox<>(MasterClient.LoadBalanceMode.values());
         checkWorkersButton = new JButton("Check Workers");
         runDistributedButton = new JButton("Run Distributed (2 Workers)");
         JButton benchmarkSuiteButton = new JButton("Benchmark Suite & Graphs");
 
         distributedPanel.add(worker1StatusLabel);
         distributedPanel.add(worker2StatusLabel);
+        distributedPanel.add(new JLabel("Split:"));
+        distributedPanel.add(loadBalanceSelector);
         distributedPanel.add(checkWorkersButton);
         distributedPanel.add(runDistributedButton);
         distributedPanel.add(benchmarkSuiteButton);
@@ -217,8 +229,18 @@ public class ImageProcessorFrame extends JFrame {
         infoPanel.add(distributedMetricsPanel);
         infoPanel.add(statusLabel);
 
+        recoveryLogArea = new JTextArea(3, 80);
+        recoveryLogArea.setEditable(false);
+        recoveryLogArea.setFont(new Font("Monospaced", Font.PLAIN, 11));
+        JScrollPane logScroll = new JScrollPane(recoveryLogArea);
+        logScroll.setBorder(BorderFactory.createTitledBorder("Distributed Health & Recovery Log"));
+
+        JPanel southContainer = new JPanel(new BorderLayout(0, 6));
+        southContainer.add(infoPanel, BorderLayout.NORTH);
+        southContainer.add(logScroll, BorderLayout.CENTER);
+
         bottomPanel.add(controlsWrapper, BorderLayout.CENTER);
-        bottomPanel.add(infoPanel, BorderLayout.SOUTH);
+        bottomPanel.add(southContainer, BorderLayout.SOUTH);
         rootPanel.add(bottomPanel, BorderLayout.SOUTH);
 
         // Wire up sequential button actions
@@ -235,6 +257,11 @@ public class ImageProcessorFrame extends JFrame {
         checkWorkersButton.addActionListener(e -> handleCheckWorkers());
         runDistributedButton.addActionListener(e -> handleRunDistributed());
         benchmarkSuiteButton.addActionListener(e -> handleOpenBenchmarkSuite());
+
+        // Lightweight non-blocking heartbeat timer (every 5 seconds)
+        Timer heartbeatTimer = new Timer(5000, e -> checkWorkersAsync(false));
+        heartbeatTimer.setRepeats(true);
+        heartbeatTimer.start();
     }
 
     /**
@@ -422,33 +449,64 @@ public class ImageProcessorFrame extends JFrame {
     }
 
     /**
-     * Checks connectivity to Worker 1 (localhost:5001) and Worker 2 (localhost:5002)
-     * off the Swing EDT.
+     * Checks connectivity & heartbeat latency to Worker 1 (localhost:5001) and
+     * Worker 2 (localhost:5002) off the Swing EDT.
      */
     private void handleCheckWorkers() {
-        checkWorkersButton.setEnabled(false);
-        statusLabel.setText("Checking worker connections...");
+        checkWorkersAsync(true);
+    }
 
-        SwingWorker<boolean[], Void> worker = new SwingWorker<>() {
+    private void checkWorkersAsync(boolean userTriggered) {
+        if (healthCheckInFlight) {
+            return;
+        }
+        healthCheckInFlight = true;
+        if (userTriggered) {
+            checkWorkersButton.setEnabled(false);
+            statusLabel.setText("Checking worker heartbeats...");
+        }
+
+        SwingWorker<MasterClient.WorkerHealth[], Void> worker = new SwingWorker<>() {
             @Override
-            protected boolean[] doInBackground() {
-                boolean w1 = MasterClient.isWorkerOnline(MasterClient.DEFAULT_HOST, MasterClient.WORKER_1_PORT);
-                boolean w2 = MasterClient.isWorkerOnline(MasterClient.DEFAULT_HOST, MasterClient.WORKER_2_PORT);
-                return new boolean[]{w1, w2};
+            protected MasterClient.WorkerHealth[] doInBackground() {
+                MasterClient.WorkerHealth w1 = MasterClient.checkWorkerHealth(
+                        MasterClient.DEFAULT_HOST, MasterClient.WORKER_1_PORT);
+                MasterClient.WorkerHealth w2 = MasterClient.checkWorkerHealth(
+                        MasterClient.DEFAULT_HOST, MasterClient.WORKER_2_PORT);
+                return new MasterClient.WorkerHealth[]{w1, w2};
             }
 
             @Override
             protected void done() {
-                checkWorkersButton.setEnabled(true);
+                healthCheckInFlight = false;
+                if (userTriggered) {
+                    checkWorkersButton.setEnabled(true);
+                }
                 try {
-                    boolean[] status = get();
-                    updateWorkerStatusLabel(worker1StatusLabel, "Worker 1 (5001)", status[0]);
-                    updateWorkerStatusLabel(worker2StatusLabel, "Worker 2 (5002)", status[1]);
-                    statusLabel.setText(status[0] && status[1]
-                            ? "Both workers are online and ready."
-                            : "One or more workers are offline. Start WorkerServer processes first.");
+                    MasterClient.WorkerHealth[] health = get();
+                    updateWorkerHealthLabel(worker1StatusLabel, "Worker 1 (5001)", health[0]);
+                    updateWorkerHealthLabel(worker2StatusLabel, "Worker 2 (5002)", health[1]);
+
+                    if (lastWorker1Online == null || lastWorker1Online != health[0].online) {
+                        appendRecoveryLog("Heartbeat: Worker 1 (5001) is now " + health[0].toStatusString());
+                        lastWorker1Online = health[0].online;
+                    }
+                    if (lastWorker2Online == null || lastWorker2Online != health[1].online) {
+                        appendRecoveryLog("Heartbeat: Worker 2 (5002) is now " + health[1].toStatusString());
+                        lastWorker2Online = health[1].online;
+                    }
+
+                    if (userTriggered) {
+                        statusLabel.setText(health[0].online && health[1].online
+                                ? "Both workers are online and responding to heartbeats."
+                                : (health[0].online || health[1].online
+                                        ? "One worker is online; failover to surviving worker is active."
+                                        : "Both workers are offline. Start WorkerServer processes first."));
+                    }
                 } catch (Exception ex) {
-                    statusLabel.setText("Failed to check worker status.");
+                    if (userTriggered) {
+                        statusLabel.setText("Failed to check worker status.");
+                    }
                 }
             }
         };
@@ -456,14 +514,19 @@ public class ImageProcessorFrame extends JFrame {
         worker.execute();
     }
 
-    private void updateWorkerStatusLabel(JLabel label, String prefix, boolean online) {
-        if (online) {
-            label.setText(prefix + ": Online");
+    private void updateWorkerHealthLabel(JLabel label, String prefix, MasterClient.WorkerHealth health) {
+        if (health.online) {
+            label.setText(prefix + ": " + health.toStatusString());
             label.setForeground(new Color(25, 130, 60));
         } else {
             label.setText(prefix + ": Offline");
             label.setForeground(new Color(180, 40, 40));
         }
+    }
+
+    private void appendRecoveryLog(String message) {
+        recoveryLogArea.append(message + "\n");
+        recoveryLogArea.setCaretPosition(recoveryLogArea.getDocument().getLength());
     }
 
     /**
@@ -475,7 +538,8 @@ public class ImageProcessorFrame extends JFrame {
         }
 
         FilterOperation operation = (FilterOperation) operationSelector.getSelectedItem();
-        if (operation == null) {
+        MasterClient.LoadBalanceMode lbMode = (MasterClient.LoadBalanceMode) loadBalanceSelector.getSelectedItem();
+        if (operation == null || lbMode == null) {
             return;
         }
 
@@ -485,12 +549,12 @@ public class ImageProcessorFrame extends JFrame {
         final BufferedImage inputSnapshot = processedImage;
 
         runDistributedButton.setEnabled(false);
-        statusLabel.setText("Running Distributed " + operation + " across 2 workers...");
+        statusLabel.setText("Running Distributed " + operation + " [" + lbMode + "]...");
 
         SwingWorker<MasterClient.DistributedResult, Void> worker = new SwingWorker<>() {
             @Override
             protected MasterClient.DistributedResult doInBackground() throws Exception {
-                return MasterClient.processDistributed(inputSnapshot, opCode, delta);
+                return MasterClient.processDistributed(inputSnapshot, opCode, delta, lbMode);
             }
 
             @Override
@@ -501,8 +565,16 @@ public class ImageProcessorFrame extends JFrame {
                     processedImage = result.image;
                     processedPanel.setImage(processedImage);
 
-                    updateWorkerStatusLabel(worker1StatusLabel, "Worker 1 (5001)", true);
-                    updateWorkerStatusLabel(worker2StatusLabel, "Worker 2 (5002)", true);
+                    for (String event : result.eventLog) {
+                        appendRecoveryLog(event);
+                    }
+                    appendRecoveryLog(String.format(
+                            "Telemetry [%s]: W1=%d rows (%.2f ms), W2=%d rows (%.2f ms), Total=%.2f ms",
+                            result.loadBalanceMode.name(),
+                            result.worker1Rows, result.worker1TimeMs,
+                            result.worker2Rows, result.worker2TimeMs,
+                            result.elapsedMs));
+                    checkWorkersAsync(false);
 
                     distributedTimeLabel.setText(String.format("Distributed Execution Time: %.2f ms", result.elapsedMs));
 
@@ -518,13 +590,16 @@ public class ImageProcessorFrame extends JFrame {
                         distributedEfficiencyLabel.setText("Distributed Efficiency: N/A");
                     }
 
-                    statusLabel.setText("Applied Distributed " + operation + " (2 workers).");
+                    statusLabel.setText(result.recovered
+                            ? "Applied Distributed " + operation + " (Recovered via worker failover)."
+                            : "Applied Distributed " + operation + " (2 workers).");
                 } catch (Exception ex) {
                     Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                    appendRecoveryLog("Distributed job failed: " + cause.getMessage());
                     showError("Distributed processing failed:\n" + cause.getMessage()
-                            + "\n\nMake sure WorkerServer processes are running on ports 5001 and 5002.");
-                    statusLabel.setText("Distributed processing failed (worker offline or unreachable).");
-                    handleCheckWorkers();
+                            + "\n\nMake sure at least one WorkerServer is running on port 5001 or 5002.");
+                    statusLabel.setText("Distributed processing failed (all workers unreachable).");
+                    checkWorkersAsync(false);
                 }
             }
         };

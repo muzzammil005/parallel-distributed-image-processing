@@ -66,7 +66,16 @@ public class WorkerServer {
         DataInputStream in = new DataInputStream(new BufferedInputStream(client.getInputStream()));
         DataOutputStream out = new DataOutputStream(new BufferedOutputStream(client.getOutputStream()));
 
-        DistributedProtocol.TileRequest req = DistributedProtocol.readRequest(in);
+        long jobId = in.readLong();
+        int operation = in.readInt();
+
+        if (operation == DistributedProtocol.OP_PING) {
+            out.writeInt(DistributedProtocol.PING_ACK);
+            out.flush();
+            return;
+        }
+
+        DistributedProtocol.TileRequest req = DistributedProtocol.readRequestBody(in, jobId, operation);
         int coreHeight = req.endY - req.startY;
         int[] corePixels = processTile(req);
 

@@ -6,13 +6,17 @@ import com.pdc.imageprocessor.benchmark.BenchmarkResult.BenchmarkMode;
 import com.pdc.imageprocessor.benchmark.BenchmarkResult.BenchmarkOperation;
 import com.pdc.imageprocessor.benchmark.BenchmarkResult.BenchmarkSuiteResult;
 import com.pdc.imageprocessor.benchmark.BenchmarkResult.ModeMetrics;
+import com.pdc.imageprocessor.benchmark.ImageValidator.ValidationResult;
 import com.pdc.imageprocessor.distributed.MasterClient;
 
+import java.awt.Color;
 import java.awt.image.BufferedImage;
 import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileWriter;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
@@ -27,6 +31,49 @@ import java.util.Map;
 public class BenchmarkRunner {
 
     public static final int DEFAULT_TRIALS = 5;
+    public static final int[] SCALABILITY_SIZES = {500, 1500, 3000, 5000};
+
+    public static class ScalabilityEntry {
+        public final int width;
+        public final int height;
+        public final BenchmarkOperation operation;
+        public final BenchmarkMode mode;
+        public final boolean available;
+        public final String statusReason;
+        public final int trials;
+        public final double avgMs;
+        public final double speedup;
+        public final double efficiencyPct;
+        public final String validationStatus;
+
+        private ScalabilityEntry(int width, int height, BenchmarkOperation operation, BenchmarkMode mode,
+                                 boolean available, String statusReason, int trials, double avgMs,
+                                 double speedup, double efficiencyPct, String validationStatus) {
+            this.width = width;
+            this.height = height;
+            this.operation = operation;
+            this.mode = mode;
+            this.available = available;
+            this.statusReason = statusReason;
+            this.trials = trials;
+            this.avgMs = avgMs;
+            this.speedup = speedup;
+            this.efficiencyPct = efficiencyPct;
+            this.validationStatus = validationStatus;
+        }
+
+        public static ScalabilityEntry ok(int width, int height, BenchmarkOperation op, BenchmarkMode mode,
+                                          int trials, double avgMs, double speedup, double efficiencyPct,
+                                          String validationStatus) {
+            return new ScalabilityEntry(width, height, op, mode, true, "OK", trials, avgMs,
+                    speedup, efficiencyPct, validationStatus);
+        }
+
+        public static ScalabilityEntry unavailable(int width, int height, BenchmarkOperation op, BenchmarkMode mode,
+                                                   String reason) {
+            return new ScalabilityEntry(width, height, op, mode, false, reason, 0, 0.0, 0.0, 0.0, "N/A");
+        }
+    }
 
     @FunctionalInterface
     public interface ProgressListener {
@@ -81,7 +128,8 @@ public class BenchmarkRunner {
             double seqAvgMs = seqStats.avgMs;
 
             results.get(op).put(BenchmarkMode.SEQUENTIAL,
-                    ModeMetrics.of(trials, seqAvgMs, seqStats.minMs, seqStats.maxMs, 1.0, 100.0, 0));
+                    ModeMetrics.of(trials, seqAvgMs, seqStats.minMs, seqStats.maxMs, 1.0, 100.0,
+                            ValidationResult.selfPass(seqOutput)));
 
             // 2. Parallel (2, 4, 8 threads)
             for (BenchmarkMode parMode : new BenchmarkMode[]{
@@ -92,15 +140,17 @@ public class BenchmarkRunner {
                         "Benchmarking " + op + " - " + parMode.getDisplayName() + "...");
 
                 TrialStats parStats = measureLocal(() -> runParallel(source, op, threads), trials);
-                long mismatches = countPixelMismatches(seqOutput, parStats.lastOutput);
-                totalMismatches += mismatches;
+                ValidationResult validation = ImageValidator.compare(seqOutput, parStats.lastOutput);
+                if (validation.mismatchCount > 0) {
+                    totalMismatches += validation.mismatchCount;
+                }
 
                 double speedup = parStats.avgMs > 0 ? seqAvgMs / parStats.avgMs : 0.0;
                 double efficiency = (speedup / threads) * 100.0;
 
                 results.get(op).put(parMode,
                         ModeMetrics.of(trials, parStats.avgMs, parStats.minMs, parStats.maxMs,
-                                speedup, efficiency, mismatches));
+                                speedup, efficiency, validation));
             }
 
             // 3. Distributed (2 workers)
@@ -133,8 +183,10 @@ public class BenchmarkRunner {
                     }
 
                     double distAvgMs = sumMs / trials;
-                    long mismatches = countPixelMismatches(seqOutput, distOutput);
-                    totalMismatches += mismatches;
+                    ValidationResult validation = ImageValidator.compare(seqOutput, distOutput);
+                    if (validation.mismatchCount > 0) {
+                        totalMismatches += validation.mismatchCount;
+                    }
 
                     double speedup = distAvgMs > 0 ? seqAvgMs / distAvgMs : 0.0;
                     double efficiency = (speedup / 2.0) * 100.0;
@@ -142,7 +194,7 @@ public class BenchmarkRunner {
 
                     results.get(op).put(BenchmarkMode.DISTRIBUTED_2,
                             ModeMetrics.of(trials, distAvgMs, minMs, maxMs,
-                                    speedup, efficiency, mismatches));
+                                    speedup, efficiency, validation));
                 } catch (IOException ex) {
                     workersOnline = false;
                     distributedWarning = "Distributed benchmark failed (" + ex.getMessage() + "). Remaining marked N/A.";
@@ -222,11 +274,11 @@ public class BenchmarkRunner {
 
     /**
      * Exports all benchmark metrics (including image dimensions, min/avg/max, trials,
-     * speedup, efficiency, and pixel mismatches) to a CSV file.
+     * speedup, efficiency, and Phase 6A correctness validation metrics) to a CSV file.
      */
     public static void exportToCsv(BenchmarkSuiteResult suite, File file) throws IOException {
         try (BufferedWriter writer = new BufferedWriter(new FileWriter(file))) {
-            writer.write("ImageWidth,ImageHeight,Trials,Operation,Mode,Status,Avg_ms,Min_ms,Max_ms,Speedup,Efficiency_Pct,Pixel_Mismatches");
+            writer.write("ImageWidth,ImageHeight,Trials,Operation,Mode,Status,Avg_ms,Min_ms,Max_ms,Speedup,Efficiency_Pct,Pixel_Mismatches,MSE,Max_Channel_Diff,Matching_Pixel_Pct,Validation_Status");
             writer.newLine();
 
             for (BenchmarkOperation op : BenchmarkOperation.values()) {
@@ -234,18 +286,189 @@ public class BenchmarkRunner {
                     ModeMetrics m = suite.getMetrics(op, mode);
                     if (m.available) {
                         writer.write(String.format(Locale.US,
-                                "%d,%d,%d,\"%s\",\"%s\",OK,%.4f,%.4f,%.4f,%.4f,%.2f,%d",
+                                "%d,%d,%d,\"%s\",\"%s\",OK,%.4f,%.4f,%.4f,%.4f,%.2f,%d,%.6f,%d,%.4f,%s",
                                 suite.imageWidth, suite.imageHeight, m.trials,
                                 op.getDisplayName(), mode.getDisplayName(),
-                                m.avgMs, m.minMs, m.maxMs, m.speedup, m.efficiencyPct, m.mismatchCount));
+                                m.avgMs, m.minMs, m.maxMs, m.speedup, m.efficiencyPct,
+                                m.mismatchCount, m.mse, m.maxChannelDiff, m.matchingPixelPct, m.validationStatus));
                     } else {
                         writer.write(String.format(Locale.US,
-                                "%d,%d,%d,\"%s\",\"%s\",N/A,N/A,N/A,N/A,N/A,N/A,N/A",
+                                "%d,%d,%d,\"%s\",\"%s\",N/A,N/A,N/A,N/A,N/A,N/A,N/A,N/A,N/A,N/A,N/A",
                                 suite.imageWidth, suite.imageHeight, suite.trialsPerMode,
                                 op.getDisplayName(), mode.getDisplayName()));
                     }
                     writer.newLine();
                 }
+            }
+        }
+    }
+
+    /**
+     * Phase 6D: Benchmarks synthetic images across multiple sizes (e.g., 500, 1500,
+     * 3000, 5000) with 1 warm-up + measured trials, guarding against OutOfMemoryError
+     * and socket timeouts by recording unavailable entries as N/A with the reason.
+     */
+    public static List<ScalabilityEntry> runScalabilitySuite(
+            BenchmarkOperation op, int[] sizes, int trials,
+            String host1, int port1, String host2, int port2,
+            ProgressListener listener) {
+
+        List<ScalabilityEntry> entries = new ArrayList<>();
+        BenchmarkMode[] modes = BenchmarkMode.values();
+        int totalSteps = sizes.length * modes.length;
+        int step = 0;
+
+        boolean workersOnline = MasterClient.isWorkerOnline(host1, port1)
+                && MasterClient.isWorkerOnline(host2, port2);
+
+        for (int size : sizes) {
+            BufferedImage synthetic = null;
+            String allocError = null;
+            try {
+                synthetic = generateSyntheticImage(size, size);
+            } catch (OutOfMemoryError oom) {
+                allocError = "OutOfMemoryError allocating " + size + "x" + size;
+                System.gc();
+            } catch (RuntimeException ex) {
+                allocError = ex.getClass().getSimpleName() + " allocating " + size + "x" + size;
+            }
+
+            if (synthetic == null) {
+                for (BenchmarkMode mode : modes) {
+                    step++;
+                    notifyProgress(listener, step, totalSteps,
+                            size + "x" + size + " " + mode.getDisplayName() + " -> N/A");
+                    entries.add(ScalabilityEntry.unavailable(size, size, op, mode, allocError));
+                }
+                continue;
+            }
+
+            // 1. Sequential
+            step++;
+            notifyProgress(listener, step - 1, totalSteps,
+                    String.format("Scalability %dx%d: %s - Sequential...", size, size, op));
+            double seqAvgMs = -1.0;
+            BufferedImage seqOutput = null;
+            try {
+                final BufferedImage srcRef = synthetic;
+                TrialStats seqStats = measureLocal(() -> runSequential(srcRef, op), trials);
+                seqAvgMs = seqStats.avgMs;
+                seqOutput = seqStats.lastOutput;
+                entries.add(ScalabilityEntry.ok(size, size, op, BenchmarkMode.SEQUENTIAL,
+                        trials, seqAvgMs, 1.0, 100.0, "PASS"));
+            } catch (OutOfMemoryError oom) {
+                System.gc();
+                entries.add(ScalabilityEntry.unavailable(size, size, op, BenchmarkMode.SEQUENTIAL, "OutOfMemoryError"));
+            } catch (Throwable t) {
+                entries.add(ScalabilityEntry.unavailable(size, size, op, BenchmarkMode.SEQUENTIAL, t.getMessage()));
+            }
+
+            // 2. Parallel (2, 4, 8 threads)
+            for (BenchmarkMode parMode : new BenchmarkMode[]{
+                    BenchmarkMode.PARALLEL_2, BenchmarkMode.PARALLEL_4, BenchmarkMode.PARALLEL_8}) {
+                step++;
+                int threads = parMode.getWorkerCount();
+                notifyProgress(listener, step - 1, totalSteps,
+                        String.format("Scalability %dx%d: %s - %s...", size, size, op, parMode.getDisplayName()));
+                try {
+                    final BufferedImage srcRef = synthetic;
+                    TrialStats parStats = measureLocal(() -> runParallel(srcRef, op, threads), trials);
+                    String valStatus = (seqOutput != null)
+                            ? ImageValidator.compare(seqOutput, parStats.lastOutput).status
+                            : "N/A";
+                    double speedup = (seqAvgMs > 0 && parStats.avgMs > 0) ? (seqAvgMs / parStats.avgMs) : 0.0;
+                    double eff = (speedup > 0) ? (speedup / threads) * 100.0 : 0.0;
+                    entries.add(ScalabilityEntry.ok(size, size, op, parMode, trials, parStats.avgMs, speedup, eff, valStatus));
+                } catch (OutOfMemoryError oom) {
+                    System.gc();
+                    entries.add(ScalabilityEntry.unavailable(size, size, op, parMode, "OutOfMemoryError"));
+                } catch (Throwable t) {
+                    entries.add(ScalabilityEntry.unavailable(size, size, op, parMode, t.getMessage()));
+                }
+            }
+
+            // 3. Distributed (2 workers)
+            step++;
+            notifyProgress(listener, step - 1, totalSteps,
+                    String.format("Scalability %dx%d: %s - Distributed...", size, size, op));
+            if (!workersOnline) {
+                entries.add(ScalabilityEntry.unavailable(size, size, op, BenchmarkMode.DISTRIBUTED_2, "Workers offline"));
+            } else {
+                try {
+                    // Warm-up
+                    MasterClient.processDistributed(synthetic, op.getProtocolOp(), op.getBrightnessDelta(),
+                            host1, port1, host2, port2);
+                    double sumMs = 0.0;
+                    BufferedImage distOut = null;
+                    for (int t = 0; t < trials; t++) {
+                        MasterClient.DistributedResult res = MasterClient.processDistributed(
+                                synthetic, op.getProtocolOp(), op.getBrightnessDelta(),
+                                host1, port1, host2, port2);
+                        sumMs += res.elapsedMs;
+                        distOut = res.image;
+                    }
+                    double distAvgMs = sumMs / trials;
+                    String valStatus = (seqOutput != null)
+                            ? ImageValidator.compare(seqOutput, distOut).status
+                            : "N/A";
+                    double speedup = (seqAvgMs > 0 && distAvgMs > 0) ? (seqAvgMs / distAvgMs) : 0.0;
+                    double eff = (speedup > 0) ? (speedup / 2.0) * 100.0 : 0.0;
+                    entries.add(ScalabilityEntry.ok(size, size, op, BenchmarkMode.DISTRIBUTED_2,
+                            trials, distAvgMs, speedup, eff, valStatus));
+                } catch (OutOfMemoryError oom) {
+                    System.gc();
+                    entries.add(ScalabilityEntry.unavailable(size, size, op, BenchmarkMode.DISTRIBUTED_2, "OutOfMemoryError"));
+                } catch (IOException ioEx) {
+                    entries.add(ScalabilityEntry.unavailable(size, size, op, BenchmarkMode.DISTRIBUTED_2,
+                            "Socket/Timeout: " + ioEx.getMessage()));
+                } catch (Throwable t) {
+                    entries.add(ScalabilityEntry.unavailable(size, size, op, BenchmarkMode.DISTRIBUTED_2, t.getMessage()));
+                }
+            }
+
+            // Release large buffers between sizes
+            seqOutput = null;
+            synthetic = null;
+            System.gc();
+        }
+
+        notifyProgress(listener, totalSteps, totalSteps, "Scalability suite complete.");
+        return entries;
+    }
+
+    public static BufferedImage generateSyntheticImage(int width, int height) {
+        BufferedImage img = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+        int[] pixels = new int[width * height];
+        for (int y = 0; y < height; y++) {
+            int row = y * width;
+            for (int x = 0; x < width; x++) {
+                int r = (x * 7 + y * 3) & 0xFF;
+                int g = (x * 5 + y * 11) & 0xFF;
+                int b = ((x ^ y) * 13) & 0xFF;
+                pixels[row + x] = (0xFF << 24) | (r << 16) | (g << 8) | b;
+            }
+        }
+        img.setRGB(0, 0, width, height, pixels, 0, width);
+        return img;
+    }
+
+    public static void exportScalabilityToCsv(List<ScalabilityEntry> entries, File file) throws IOException {
+        try (BufferedWriter writer = new BufferedWriter(new FileWriter(file))) {
+            writer.write("ImageWidth,ImageHeight,Operation,Mode,Status,Reason,Trials,Avg_ms,Speedup,Efficiency_Pct,Validation_Status");
+            writer.newLine();
+            for (ScalabilityEntry e : entries) {
+                if (e.available) {
+                    writer.write(String.format(Locale.US,
+                            "%d,%d,\"%s\",\"%s\",OK,\"%s\",%d,%.4f,%.4f,%.2f,%s",
+                            e.width, e.height, e.operation.getDisplayName(), e.mode.getDisplayName(),
+                            e.statusReason, e.trials, e.avgMs, e.speedup, e.efficiencyPct, e.validationStatus));
+                } else {
+                    String safeReason = e.statusReason == null ? "Unavailable" : e.statusReason.replace("\"", "'");
+                    writer.write(String.format(Locale.US,
+                            "%d,%d,\"%s\",\"%s\",N/A,\"%s\",0,N/A,N/A,N/A,N/A",
+                            e.width, e.height, e.operation.getDisplayName(), e.mode.getDisplayName(), safeReason));
+                }
+                writer.newLine();
             }
         }
     }

@@ -19,25 +19,22 @@ public class ImageProcessor {
     public static BufferedImage toGrayscale(BufferedImage source) {
         int width = source.getWidth();
         int height = source.getHeight();
+        int[] srcPixels = source.getRGB(0, 0, width, height, null, 0, width);
+        int[] dstPixels = new int[width * height];
 
-        BufferedImage result = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+        for (int i = 0; i < srcPixels.length; i++) {
+            int argb = srcPixels[i];
+            int alpha = (argb >> 24) & 0xFF;
+            int red = (argb >> 16) & 0xFF;
+            int green = (argb >> 8) & 0xFF;
+            int blue = argb & 0xFF;
 
-        for (int y = 0; y < height; y++) {
-            for (int x = 0; x < width; x++) {
-                int argb = source.getRGB(x, y);
-
-                int alpha = (argb >> 24) & 0xFF;
-                int red = (argb >> 16) & 0xFF;
-                int green = (argb >> 8) & 0xFF;
-                int blue = argb & 0xFF;
-
-                int gray = clamp((int) Math.round(0.299 * red + 0.587 * green + 0.114 * blue));
-
-                int newPixel = (alpha << 24) | (gray << 16) | (gray << 8) | gray;
-                result.setRGB(x, y, newPixel);
-            }
+            int gray = clamp((int) Math.round(0.299 * red + 0.587 * green + 0.114 * blue));
+            dstPixels[i] = (alpha << 24) | (gray << 16) | (gray << 8) | gray;
         }
 
+        BufferedImage result = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+        result.setRGB(0, 0, width, height, dstPixels, 0, width);
         return result;
     }
 
@@ -52,23 +49,21 @@ public class ImageProcessor {
     public static BufferedImage adjustBrightness(BufferedImage source, int delta) {
         int width = source.getWidth();
         int height = source.getHeight();
+        int[] srcPixels = source.getRGB(0, 0, width, height, null, 0, width);
+        int[] dstPixels = new int[width * height];
 
-        BufferedImage result = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+        for (int i = 0; i < srcPixels.length; i++) {
+            int argb = srcPixels[i];
+            int alpha = (argb >> 24) & 0xFF;
+            int red = clamp(((argb >> 16) & 0xFF) + delta);
+            int green = clamp(((argb >> 8) & 0xFF) + delta);
+            int blue = clamp((argb & 0xFF) + delta);
 
-        for (int y = 0; y < height; y++) {
-            for (int x = 0; x < width; x++) {
-                int argb = source.getRGB(x, y);
-
-                int alpha = (argb >> 24) & 0xFF;
-                int red = clamp(((argb >> 16) & 0xFF) + delta);
-                int green = clamp(((argb >> 8) & 0xFF) + delta);
-                int blue = clamp((argb & 0xFF) + delta);
-
-                int newPixel = (alpha << 24) | (red << 16) | (green << 8) | blue;
-                result.setRGB(x, y, newPixel);
-            }
+            dstPixels[i] = (alpha << 24) | (red << 16) | (green << 8) | blue;
         }
 
+        BufferedImage result = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+        result.setRGB(0, 0, width, height, dstPixels, 0, width);
         return result;
     }
 
@@ -83,10 +78,11 @@ public class ImageProcessor {
     public static BufferedImage boxBlur(BufferedImage source) {
         int width = source.getWidth();
         int height = source.getHeight();
-
-        BufferedImage result = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+        int[] srcPixels = source.getRGB(0, 0, width, height, null, 0, width);
+        int[] dstPixels = new int[width * height];
 
         for (int y = 0; y < height; y++) {
+            int rowOffset = y * width;
             for (int x = 0; x < width; x++) {
                 int sumRed = 0;
                 int sumGreen = 0;
@@ -94,25 +90,27 @@ public class ImageProcessor {
 
                 for (int dy = -1; dy <= 1; dy++) {
                     int ny = clampIndex(y + dy, 0, height - 1);
+                    int neighborRow = ny * width;
                     for (int dx = -1; dx <= 1; dx++) {
                         int nx = clampIndex(x + dx, 0, width - 1);
-                        int neighborRgb = source.getRGB(nx, ny);
+                        int neighborRgb = srcPixels[neighborRow + nx];
                         sumRed += (neighborRgb >> 16) & 0xFF;
                         sumGreen += (neighborRgb >> 8) & 0xFF;
                         sumBlue += neighborRgb & 0xFF;
                     }
                 }
 
-                int alpha = (source.getRGB(x, y) >> 24) & 0xFF;
+                int alpha = (srcPixels[rowOffset + x] >> 24) & 0xFF;
                 int avgRed = clamp((int) Math.round(sumRed / 9.0));
                 int avgGreen = clamp((int) Math.round(sumGreen / 9.0));
                 int avgBlue = clamp((int) Math.round(sumBlue / 9.0));
 
-                int newPixel = (alpha << 24) | (avgRed << 16) | (avgGreen << 8) | avgBlue;
-                result.setRGB(x, y, newPixel);
+                dstPixels[rowOffset + x] = (alpha << 24) | (avgRed << 16) | (avgGreen << 8) | avgBlue;
             }
         }
 
+        BufferedImage result = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+        result.setRGB(0, 0, width, height, dstPixels, 0, width);
         return result;
     }
 
@@ -128,9 +126,17 @@ public class ImageProcessor {
     public static BufferedImage sobelEdgeDetection(BufferedImage source) {
         int width = source.getWidth();
         int height = source.getHeight();
+        int[] srcPixels = source.getRGB(0, 0, width, height, null, 0, width);
+        int[] luminance = new int[width * height];
+        int[] dstPixels = new int[width * height];
 
-        // Temporary working buffer keeps the source image completely untouched
-        int[][] luminance = toLuminanceBuffer(source);
+        for (int i = 0; i < srcPixels.length; i++) {
+            int argb = srcPixels[i];
+            int red = (argb >> 16) & 0xFF;
+            int green = (argb >> 8) & 0xFF;
+            int blue = argb & 0xFF;
+            luminance[i] = clamp((int) Math.round(0.299 * red + 0.587 * green + 0.114 * blue));
+        }
 
         int[][] kernelX = {
                 {-1, 0, 1},
@@ -143,54 +149,32 @@ public class ImageProcessor {
                 {1, 2, 1}
         };
 
-        BufferedImage result = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
-
         for (int y = 0; y < height; y++) {
+            int rowOffset = y * width;
             for (int x = 0; x < width; x++) {
                 int gx = 0;
                 int gy = 0;
 
                 for (int ky = -1; ky <= 1; ky++) {
                     int ny = clampIndex(y + ky, 0, height - 1);
+                    int neighborRow = ny * width;
                     for (int kx = -1; kx <= 1; kx++) {
                         int nx = clampIndex(x + kx, 0, width - 1);
-                        int gray = luminance[ny][nx];
+                        int gray = luminance[neighborRow + nx];
                         gx += gray * kernelX[ky + 1][kx + 1];
                         gy += gray * kernelY[ky + 1][kx + 1];
                     }
                 }
 
                 int magnitude = clamp((int) Math.round(Math.hypot(gx, gy)));
-                int alpha = (source.getRGB(x, y) >> 24) & 0xFF;
-
-                int newPixel = (alpha << 24) | (magnitude << 16) | (magnitude << 8) | magnitude;
-                result.setRGB(x, y, newPixel);
+                int alpha = (srcPixels[rowOffset + x] >> 24) & 0xFF;
+                dstPixels[rowOffset + x] = (alpha << 24) | (magnitude << 16) | (magnitude << 8) | magnitude;
             }
         }
 
+        BufferedImage result = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+        result.setRGB(0, 0, width, height, dstPixels, 0, width);
         return result;
-    }
-
-    /**
-     * Builds a temporary 2D grayscale luminance buffer from the source image
-     * without modifying the source image.
-     */
-    private static int[][] toLuminanceBuffer(BufferedImage source) {
-        int width = source.getWidth();
-        int height = source.getHeight();
-        int[][] buffer = new int[height][width];
-
-        for (int y = 0; y < height; y++) {
-            for (int x = 0; x < width; x++) {
-                int argb = source.getRGB(x, y);
-                int red = (argb >> 16) & 0xFF;
-                int green = (argb >> 8) & 0xFF;
-                int blue = argb & 0xFF;
-                buffer[y][x] = clamp((int) Math.round(0.299 * red + 0.587 * green + 0.114 * blue));
-            }
-        }
-
-        return buffer;
     }
 
     /**
@@ -203,13 +187,10 @@ public class ImageProcessor {
     public static BufferedImage copyImage(BufferedImage source) {
         int width = source.getWidth();
         int height = source.getHeight();
+        int[] pixels = source.getRGB(0, 0, width, height, null, 0, width);
 
         BufferedImage copy = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
-        for (int y = 0; y < height; y++) {
-            for (int x = 0; x < width; x++) {
-                copy.setRGB(x, y, source.getRGB(x, y));
-            }
-        }
+        copy.setRGB(0, 0, width, height, pixels, 0, width);
         return copy;
     }
 

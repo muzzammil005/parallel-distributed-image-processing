@@ -78,9 +78,14 @@ public class BenchmarkResult {
         public final double speedup;
         public final double efficiencyPct;
         public final long mismatchCount;
+        public final double mse;
+        public final int maxChannelDiff;
+        public final double matchingPixelPct;
+        public final String validationStatus;
 
         private ModeMetrics(boolean available, int trials, double avgMs, double minMs, double maxMs,
-                            double speedup, double efficiencyPct, long mismatchCount) {
+                            double speedup, double efficiencyPct, long mismatchCount,
+                            double mse, int maxChannelDiff, double matchingPixelPct, String validationStatus) {
             this.available = available;
             this.trials = trials;
             this.avgMs = avgMs;
@@ -89,15 +94,23 @@ public class BenchmarkResult {
             this.speedup = speedup;
             this.efficiencyPct = efficiencyPct;
             this.mismatchCount = mismatchCount;
+            this.mse = mse;
+            this.maxChannelDiff = maxChannelDiff;
+            this.matchingPixelPct = matchingPixelPct;
+            this.validationStatus = validationStatus;
         }
 
         public static ModeMetrics of(int trials, double avgMs, double minMs, double maxMs,
-                                     double speedup, double efficiencyPct, long mismatchCount) {
-            return new ModeMetrics(true, trials, avgMs, minMs, maxMs, speedup, efficiencyPct, mismatchCount);
+                                     double speedup, double efficiencyPct,
+                                     ImageValidator.ValidationResult validation) {
+            return new ModeMetrics(true, trials, avgMs, minMs, maxMs,
+                    speedup, efficiencyPct, validation.mismatchCount,
+                    validation.mse, validation.maxChannelDiff,
+                    validation.matchingPixelPct, validation.status);
         }
 
         public static ModeMetrics unavailable() {
-            return new ModeMetrics(false, 0, 0, 0, 0, 0, 0, 0);
+            return new ModeMetrics(false, 0, 0, 0, 0, 0, 0, 0, 0.0, 0, 0.0, "N/A");
         }
     }
 
